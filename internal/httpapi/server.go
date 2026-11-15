@@ -57,6 +57,11 @@ func New(cfg *config.Config, model string, log *slog.Logger, modelsDir []string)
 	s.mux.HandleFunc("/ready", s.handleReady)
 	s.mux.HandleFunc("/v1/models", s.requireAuth(s.handleModels))
 	s.mux.HandleFunc("/v1/detect", s.requireAuth(s.handleDetect))
+	// Unknown routes get the same JSON error envelope as everything else
+	// (the stdlib default is a text/plain "404 page not found").
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, r, http.StatusNotFound, "not found")
+	})
 	return s
 }
 

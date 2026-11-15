@@ -307,3 +307,16 @@ func TestDetectNaNConfidenceKeepsValidJSON(t *testing.T) {
 		t.Fatalf("response is not valid JSON: %v body=%q", err, rec.Body.String())
 	}
 }
+
+func TestUnknownRouteJSON404(t *testing.T) {
+	s, _ := testServer("", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/nope", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status=%d", rec.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] == "" || body["request_id"] == "" {
+		t.Fatalf("want JSON error envelope, got %q (%v)", rec.Body.String(), err)
+	}
+}

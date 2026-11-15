@@ -26,7 +26,8 @@ import (
 const maxDimension = 4096
 
 // maxPixels caps width*height (4096*4096), enforced alongside maxDimension so a
-// single decode can never exceed ~64 MiB of RGBA pixels.
+// single decode can never exceed ~64 MiB of 8-bit RGBA pixels (~128 MiB for a
+// 16-bit-per-channel PNG).
 const maxPixels = 4096 * 4096
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -151,6 +152,10 @@ func (s *Server) handleDetect(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, detector.ErrPoolBusy) {
 			w.Header().Set("Retry-After", "5")
 			writeError(w, r, http.StatusServiceUnavailable, "server busy, try again")
+			return
+		}
+		if errors.Is(err, detector.ErrClosed) {
+			writeError(w, r, http.StatusServiceUnavailable, "server shutting down")
 			return
 		}
 		if r.Context().Err() != nil {

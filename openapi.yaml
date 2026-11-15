@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: NVR Vision API (YOLO26)
   version: 1.0.0
-  description: Snapshot in, detections out. YOLO26 e2e, CPU, purego/no-CGO.
+  description: Snapshot in, detections out. YOLO26 (raw or e2e export), CPU, purego/no-CGO.
 servers:
   - url: http://localhost:8080
 security:

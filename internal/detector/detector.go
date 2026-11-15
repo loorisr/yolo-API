@@ -56,6 +56,9 @@ const poolWaitTimeout = 30 * time.Second
 // ErrPoolBusy is returned when no inference session frees up in time.
 var ErrPoolBusy = errors.New("inference pool busy")
 
+// ErrClosed is returned by Detect once the detector has been closed.
+var ErrClosed = errors.New("detector closed")
+
 // finite reports whether v is neither NaN nor ±Inf.
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
@@ -157,8 +160,10 @@ func New(modelPath, libPath string, imgSize, poolSize, intraThreads int, log *sl
 		_ = rt.Close()
 		return nil, err
 	}
-	probe.Close()
-	for i := 0; i < poolSize; i++ {
+	// The probe is a fully initialised session: keep it as the first pool
+	// member instead of loading the model one extra time.
+	d.pool <- probe
+	for i := 1; i < poolSize; i++ {
 		s, err := rt.NewSession(env, modelPath, opts)
 		if err != nil {
 			_ = d.Close()
@@ -266,6 +271,17 @@ func (d *ORTDetector) learnLayout(s *ort.Session) error {
 // Detect runs inference on img, filters by minConf and classes, and returns
 // detections in original-image pixel coordinates plus normalized boxes.
 func (d *ORTDetector) Detect(ctx context.Context, img image.Image, minConf float32, classes map[int]bool) ([]Detection, float64, error) {
+	origW, origH := img.Bounds().Dx(), img.Bounds().Dy()
+	if origW <= 0 || origH <= 0 {
+		return nil, 0, fmt.Errorf("empty image")
+	}
+	// Preprocess BEFORE waiting for a session: a request queued behind a busy
+	// pool then only holds the fixed-size input tensor, not the full decoded
+	// image (up to tens of MB each), and the session is never held idle while
+	// the CPU letterboxes.
+	data, scale, padX, padY := letterbox(img, d.imgSize)
+	img = nil // let the GC reclaim the decoded image while we queue
+
 	var s *ort.Session
 	timer := time.NewTimer(poolWaitTimeout)
 	defer timer.Stop()
@@ -273,6 +289,8 @@ func (d *ORTDetector) Detect(ctx context.Context, img image.Image, minConf float
 	case s = <-d.pool:
 	case <-ctx.Done():
 		return nil, 0, ctx.Err()
+	case <-d.done:
+		return nil, 0, ErrClosed
 	case <-timer.C:
 		return nil, 0, ErrPoolBusy
 	}
@@ -292,11 +310,6 @@ func (d *ORTDetector) Detect(ctx context.Context, img image.Image, minConf float
 		}
 	}()
 
-	origW, origH := img.Bounds().Dx(), img.Bounds().Dy()
-	if origW <= 0 || origH <= 0 {
-		return nil, 0, fmt.Errorf("empty image")
-	}
-	data, scale, padX, padY := letterbox(img, d.imgSize)
 	tensor, err := ort.NewTensorValue(d.rt, data, []int64{1, 3, int64(d.imgSize), int64(d.imgSize)})
 	if err != nil {
 		return nil, 0, fmt.Errorf("input tensor: %w", err)
