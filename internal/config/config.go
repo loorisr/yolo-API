@@ -82,14 +82,15 @@ func Load() (*Config, error) {
 	if c.MaxBodyMB, err = getint("MAX_BODY_MB", 8); err != nil {
 		return nil, err
 	}
-	if c.PoolSize <= 0 {
-		c.PoolSize = runtime.NumCPU()
-		if c.PoolSize > 64 {
-			c.PoolSize = 64
-		}
-		if c.PoolSize < 1 {
-			c.PoolSize = 1
-		}
+	// GOMAXPROCS(0) rather than NumCPU: it honours the container CPU limit
+	// (cgroup quota), so `docker run --cpus 2` on a 32-core host sizes the
+	// pool for 2 CPUs instead of 32.
+	cpus := max(1, runtime.GOMAXPROCS(0))
+	if c.PoolSize < 0 {
+		return nil, fmt.Errorf("invalid POOL_SIZE=%d (must be 1..64, or 0 for auto)", c.PoolSize)
+	}
+	if c.PoolSize == 0 {
+		c.PoolSize = min(cpus, 64)
 	}
 	switch lvl := strings.ToLower(strings.TrimSpace(getenv("LOG_LEVEL", "info"))); lvl {
 	case "", "info":
@@ -116,13 +117,13 @@ func Load() (*Config, error) {
 	if c.IntraThreads == 0 {
 		// Split the cores across sessions. Leaving 0 would let ORT give every
 		// session all cores, oversubscribing the CPU POOL_SIZE times over.
-		c.IntraThreads = max(1, runtime.NumCPU()/c.PoolSize)
+		c.IntraThreads = max(1, cpus/c.PoolSize)
 	}
 	if c.IntraThreads < 0 {
 		return nil, fmt.Errorf("invalid INTRA_THREADS=%d (must be >= 0)", c.IntraThreads)
 	}
-	if c.PoolSize <= 0 || c.PoolSize > 64 {
-		return nil, fmt.Errorf("invalid POOL_SIZE=%d (must be 1..64)", c.PoolSize)
+	if c.PoolSize > 64 {
+		return nil, fmt.Errorf("invalid POOL_SIZE=%d (must be 1..64, or 0 for auto)", c.PoolSize)
 	}
 	return c, nil
 }

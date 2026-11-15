@@ -73,6 +73,7 @@ Toutes les erreurs sont en JSON :
 |---|---|---|
 | `400` | Bad request | `min_conf` invalide, `classes` inconnue, image illisible, `Content-Type` non supporté, champ `image` manquant, dimensions hors limites |
 | `401` | Unauthorized | Clé API manquante/invalide (si `API_KEY` définie) |
+| `404` | Not Found | Route inconnue |
 | `405` | Method Not Allowed | Mauvaise méthode HTTP |
 | `413` | Payload Too Large | Corps > `MAX_BODY_MB` (défaut 8 Mo) |
 | `499` | Client Closed Request | Client a coupé la connexion pendant l'inférence |
@@ -160,8 +161,8 @@ curl -H "X-API-Key: $API_KEY" localhost:8080/v1/models
 {
   "active": "yolo26n",
   "models": [
-    { "name": "yolo26n", "size_mb": 12.4 },
-    { "name": "yolo26s", "size_mb": 38.1 }
+    { "name": "yolo26n", "size_mb": 9.47 },
+    { "name": "yolo26s", "size_mb": 36.51 }
   ]
 }
 ```
@@ -204,7 +205,7 @@ curl -F image=@snap.jpg "localhost:8080/v1/detect"   # = MIN_CONF serveur, toute
 curl -F image=@snap.jpg "localhost:8080/v1/detect?min_conf=0.3"
 ```
 
-- `ParseMultipartForm(maxBytes)`, puis `FormFile("image")`.
+- Lecture en flux via `MultipartReader` (premier champ `image` retenu, les autres champs sont ignorés).
 - Champ manquant → `400 multipart field "image" is required`.
 - Multipart invalide → `400 invalid multipart body`.
 - Fichier vide → `400 empty image`.
@@ -233,7 +234,7 @@ Vérifiées avec `image.DecodeConfig` **avant** le décodage complet (`decodeIma
 | Limite | Valeur | Erreur |
 |---|---|---|
 | Côté max | 4096 px (`maxDimension`) | `400 image dimensions WxH exceed limits (max 4096x4096)` |
-| Total pixels max | `4096*4096` (`maxPixels`, ~16,7 MP / ~64 Mio RGBA) | `400 image dimensions WxH exceed limits (max 4096x4096)` |
+| Total pixels max | `4096*4096` (`maxPixels`, ~16,7 MP / ~64 Mio RGBA 8 bits, ~128 Mio pour un PNG 16 bits) | `400 image dimensions WxH exceed limits (max 4096x4096)` |
 | Dimensions nulles | rejetées | idem |
 
 Le nombre de décodages simultanés est aussi borné (`decodeConcurrency = 2*min(POOL_SIZE,8)`, max 16) pour plafonner la mémoire.
@@ -276,8 +277,8 @@ Le nombre de décodages simultanés est aussi borné (`decodeConcurrency = 2*min
 
 `internal/detector/detector.go` :
 
-1. **Pré-traitement (Go pur)** : letterbox → `640x640` (ratio conservé, pad gris `114`), `float32` `0..1`, NCHW `[1,3,640,640]` (redimensionnement `BiLinear` via `golang.org/x/image/draw`).
-2. **Session ORT** : une session exclusive empruntée au pool (`SessionPool`, taille `POOL_SIZE`, défaut `NumCPU`). Sessions **non** partagées entre goroutines.
+1. **Pré-traitement (Go pur)** : letterbox → `640x640` (ratio conservé, pad gris `114`), `float32` `0..1`, NCHW `[1,3,640,640]` (redimensionnement `ApproxBiLinear` via `golang.org/x/image/draw`).
+2. **Session ORT** : une session exclusive empruntée au pool (`SessionPool`, taille `POOL_SIZE`, défaut `GOMAXPROCS`). Sessions **non** partagées entre goroutines.
 3. **Layout auto-détecté** au démarrage par inférence dummy zéro :
    - e2e NMS-free `(1, N, 6)` = `[x1,y1,x2,y2,score,class_id]` → simple filtre score.
    - raw `(1, 4+nc, anchors)` ex. `(1,84,8400)` COCO → meilleur score par ancre + NMS gloutonne **par classe** (IoU `0.45`, plancher `0.01`, cap 300).
@@ -406,13 +407,13 @@ defer resp.Body.Close()
 | Var | Défaut (code) | Défaut compose | Contraintes | Effet API |
 |---|---|---|---|---|
 | `ADDR` | `:8080` | `:8080` | — | écoute HTTP |
-| `MODEL_PATH` | `/models/yolo26n.onnx` | `/models/yolo26s.onnx` | fichier doit exister (ou `MODEL_URL`) | `model`, `/v1/models:active`, `/ready:model` |
+| `MODEL_PATH` | `/models/yolo26n.onnx` | `/models/yolo26n.onnx` | fichier doit exister (ou `MODEL_URL`) | `model`, `/v1/models:active`, `/ready:model` |
 | `MODEL_URL` | vide | vide | — | download lazy si fichier manquant (timeout 15 min) |
 | `ORT_LIB_PATH` | `/usr/lib/libonnxruntime.so.1` | (image) | `.so` musl via apk | `dlopen` ; échec → `/ready` reste `503` |
 | `IMG_SIZE` | `640` | `640` | `1..2048`, doit matcher l'export | taille letterbox ; mismatch → erreur dummy inference au boot |
 | `MIN_CONF` | `0.25` | `0.25` | `0..1` | défaut de `?min_conf=` |
-| `INTRA_THREADS` | `0` (=`max(1, NumCPU/POOL_SIZE)`) | `4` | — | threads intra-op ORT par session |
-| `POOL_SIZE` | `0` (=NumCPU) | `1` | `1..64` | sessions ORT concurrentes ; tuning `POOL_SIZE × INTRA_THREADS ≈ NumCPU` |
+| `INTRA_THREADS` | `0` (=`max(1, GOMAXPROCS/POOL_SIZE)`) | `4` | `>= 0` | threads intra-op ORT par session |
+| `POOL_SIZE` | `0` (=`GOMAXPROCS`, respecte la limite CPU du conteneur) | `1` | `1..64` (`0` = auto) | sessions ORT concurrentes ; tuning `POOL_SIZE × INTRA_THREADS ≈ NumCPU` |
 | `API_KEY` | vide (ouvert) | vide | — | si définie, exigée sur `/v1/*` |
 | `MAX_BODY_MB` | `8` | `8` | `1..64` | seuil `413` |
 | `LOG_LEVEL` | `info` | `debug` | `debug/info/warn/error` | logs JSON `slog` |
