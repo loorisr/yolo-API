@@ -278,10 +278,19 @@ func (d *ORTDetector) Detect(ctx context.Context, img image.Image, minConf float
 	// Preprocess BEFORE waiting for a session: a request queued behind a busy
 	// pool then only holds the fixed-size input tensor, not the full decoded
 	// image (up to tens of MB each), and the session is never held idle while
-	// the CPU letterboxes.
+	// the CPU letterboxes. Note: this stage is not bounded by the pool size,
+	// so under a burst every queued request letterboxes concurrently (and
+	// holds its ~4.7 MiB tensor); bounding in-flight requests is the real fix.
 	data, scale, padX, padY := letterbox(img, d.imgSize)
 	img = nil // let the GC reclaim the decoded image while we queue
 
+	// Check done first: if a session is free AND the detector is closed, the
+	// select below would pick at random.
+	select {
+	case <-d.done:
+		return nil, 0, ErrClosed
+	default:
+	}
 	var s *ort.Session
 	timer := time.NewTimer(poolWaitTimeout)
 	defer timer.Stop()
