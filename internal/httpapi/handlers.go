@@ -155,6 +155,7 @@ func (s *Server) handleDetect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, detector.ErrClosed) {
+			w.Header().Set("Retry-After", "5")
 			writeError(w, r, http.StatusServiceUnavailable, "server shutting down")
 			return
 		}
