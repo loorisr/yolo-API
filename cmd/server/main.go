@@ -133,9 +133,12 @@ func run() error {
 		log.Info("shutting down")
 		// Restore default signal handling: a second Ctrl-C kills immediately.
 		stop()
-		srv.MarkUnready()
+		// MarkUnready under activeMu, after shuttingDown is set: a loader
+		// finishing concurrently would otherwise MarkReady after us and leave
+		// /ready at 200 for the whole drain.
 		activeMu.Lock()
 		shuttingDown = true
+		srv.MarkUnready()
 		d = activeDet
 		activeMu.Unlock()
 		// Refuse queued Detect calls right away; in-flight sessions finish.
