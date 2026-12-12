@@ -3,6 +3,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -11,10 +14,13 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,6 +30,28 @@ import (
 	"yolo-api/internal/detector"
 	"yolo-api/internal/httpapi"
 )
+
+// maxLoadAttempts bounds the startup retries before the process exits non-zero
+// so Docker's restart policy can start it over with a clean state.
+const maxLoadAttempts = 5
+
+// minModelBytes rejects empty/truncated model files and HTML error pages.
+const minModelBytes = 1 << 20
+
+// permanentError marks failures that will not fix themselves (bad path,
+// missing ORT library, unsupported model layout). They abort startup at once
+// instead of burning the retry budget.
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+func permanent(err error) error { return &permanentError{err: err} }
+
+func isPermanent(err error) bool {
+	var p *permanentError
+	return errors.As(err, &p)
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -38,6 +66,12 @@ func run() error {
 		return err
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	applyContainerMemoryLimit(log)
+
+	// Signal handling is set up before the loader so a SIGTERM during a slow
+	// model download cancels the retry loop instead of waiting for it.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	modelsDir := dedupe([]string{filepath.Dir(cfg.ModelPath), "/models_custom", "./models", "./models_custom"})
 	srv := httpapi.New(cfg, shortModelName(cfg.ModelPath), log, modelsDir)
@@ -50,26 +84,20 @@ func run() error {
 	var shuttingDown bool
 
 	// Load the model in the background so /health answers immediately and
-	// /ready reports 503 until the ORT pool is up.
+	// /ready reports 503 until the ORT pool is up. Transient failures (model
+	// download, smoke inference) are retried with exponential backoff; a
+	// definitive failure exits non-zero so Docker restarts the container.
+	loadErrCh := make(chan error, 1)
 	go func() {
-		if err := ensureModel(cfg, log); err != nil {
-			log.Error("model unavailable", "error", err)
-			return
-		}
-		det, err := detector.New(cfg.ModelPath, cfg.ORTLibPath, cfg.ImgSize, cfg.PoolSize, cfg.IntraThreads, log)
+		det, err := loadDetector(ctx, cfg, log)
 		if err != nil {
-			log.Error("detector failed", "error", err)
+			select {
+			case loadErrCh <- err:
+			case <-ctx.Done():
+			}
 			return
 		}
 		log.Info("ort loaded", "version", det.Version())
-		// Startup smoke test: one real inference so the logs prove end-to-end
-		// detection works (and show what the model sees), not just library
-		// load. /ready stays 503 until this succeeds.
-		if err := smokeDetect(det, cfg, log); err != nil {
-			log.Error("startup smoke detection failed — staying unready", "error", err)
-			_ = det.Close()
-			return
-		}
 		activeMu.Lock()
 		defer activeMu.Unlock()
 		if shuttingDown {
@@ -89,8 +117,6 @@ func run() error {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -101,28 +127,40 @@ func run() error {
 		close(errCh)
 	}()
 
+	var d detector.Detector
 	select {
 	case <-ctx.Done():
 		log.Info("shutting down")
+		// Restore default signal handling: a second Ctrl-C kills immediately.
+		stop()
+		srv.MarkUnready()
+		activeMu.Lock()
+		shuttingDown = true
+		d = activeDet
+		activeMu.Unlock()
+		// Refuse queued Detect calls right away; in-flight sessions finish.
+		if d != nil {
+			if dr, ok := d.(interface{ Drain() }); ok {
+				dr.Drain()
+			}
+		}
 	case err := <-errCh:
 		if err != nil {
 			return fmt.Errorf("listen: %w", err)
 		}
 		return nil
+	case err := <-loadErrCh:
+		return fmt.Errorf("model load: %w", err)
 	}
-	activeMu.Lock()
-	shuttingDown = true
-	d := activeDet
-	activeMu.Unlock()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		// Some handlers may still be inside Detect: closing the ORT runtime
 		// under them would be a use-after-free. The process is exiting
-		// anyway, so let the OS reclaim it.
+		// anyway, so let the OS reclaim it. A slow drain is not a fatal error.
 		log.Warn("graceful shutdown incomplete, skipping ORT cleanup", "error", err)
-		return err
+		return nil
 	}
 	// In-flight handlers have drained; release the ORT sessions/runtime.
 	if d != nil {
@@ -131,12 +169,63 @@ func run() error {
 	return nil
 }
 
+// loadDetector retries transient startup failures with capped exponential
+// backoff. Permanent errors (missing ORT library, invalid model layout, bad
+// configuration) abort immediately; either way the caller exits non-zero so
+// the container is restarted instead of staying up and unready forever.
+func loadDetector(ctx context.Context, cfg *config.Config, log *slog.Logger) (*detector.ORTDetector, error) {
+	backoff := 2 * time.Second
+	var lastErr error
+	for attempt := 1; attempt <= maxLoadAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		det, err := loadDetectorOnce(ctx, cfg, log)
+		if err == nil {
+			return det, nil
+		}
+		lastErr = err
+		if isPermanent(err) || attempt == maxLoadAttempts {
+			return nil, err
+		}
+		log.Error("model load failed, retrying",
+			"attempt", attempt, "max_attempts", maxLoadAttempts,
+			"retry_in", backoff.String(), "error", err)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		backoff = min(backoff*2, 60*time.Second)
+	}
+	return nil, lastErr
+}
+
+func loadDetectorOnce(ctx context.Context, cfg *config.Config, log *slog.Logger) (*detector.ORTDetector, error) {
+	if err := ensureModel(ctx, cfg, log); err != nil {
+		return nil, err
+	}
+	det, err := detector.New(cfg.ModelPath, cfg.ORTLibPath, cfg.ImgSize, cfg.PoolSize, cfg.IntraThreads, log)
+	if err != nil {
+		// Bad ORT install or model shape will not change on retry.
+		return nil, permanent(err)
+	}
+	// Startup smoke test: one real inference so the logs prove end-to-end
+	// detection works (and show what the model sees), not just library
+	// load. /ready stays 503 until this succeeds. A failure here is retried.
+	if err := smokeDetect(ctx, det, cfg, log); err != nil {
+		_ = det.Close()
+		return nil, fmt.Errorf("startup smoke detection: %w", err)
+	}
+	return det, nil
+}
+
 // smokeDetect runs a single inference at startup and logs every detected
 // object (label, confidence, pixel box). It proves the full pipeline —
 // image decode → ORT session → postprocess — works before /ready flips.
-func smokeDetect(det detector.Detector, cfg *config.Config, log *slog.Logger) error {
+func smokeDetect(ctx context.Context, det detector.Detector, cfg *config.Config, log *slog.Logger) error {
 	img, src := smokeImage(log)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	dets, inferMs, err := det.Detect(ctx, img, float32(cfg.MinConf), nil)
 	if err != nil {
@@ -200,62 +289,174 @@ func syntheticImage() image.Image {
 	return img
 }
 
-// ensureModel lazily downloads MODEL_URL to MODEL_PATH when the file is
-// missing. Without MODEL_URL a missing file is a fatal startup error for the
-// loader goroutine (server stays up, /ready stays 503).
-func ensureModel(cfg *config.Config, log *slog.Logger) error {
-	if _, err := os.Stat(cfg.ModelPath); err == nil {
+// ensureModel verifies MODEL_PATH, downloading MODEL_URL if the file is
+// missing or fails the optional MODEL_SHA256 check. Without MODEL_URL a bad
+// file is a permanent startup error.
+func ensureModel(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
+	needDownload := false
+	if st, err := os.Stat(cfg.ModelPath); err == nil {
+		if st.IsDir() {
+			return permanent(fmt.Errorf("model path %q is a directory", cfg.ModelPath))
+		}
+		if st.Size() < minModelBytes {
+			log.Warn("model file is suspiciously small", "path", cfg.ModelPath, "bytes", st.Size())
+			needDownload = true
+		} else if cfg.ModelSHA256 != "" {
+			sum, err := fileSHA256(cfg.ModelPath)
+			if err != nil {
+				return permanent(fmt.Errorf("checksum model %q: %w", cfg.ModelPath, err))
+			}
+			if sum != cfg.ModelSHA256 {
+				log.Warn("model checksum mismatch",
+					"path", cfg.ModelPath, "want", cfg.ModelSHA256, "got", sum)
+				needDownload = true
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return permanent(fmt.Errorf("stat model %q: %w", cfg.ModelPath, err))
+	} else {
+		needDownload = true
+	}
+	if !needDownload {
 		return nil
 	}
 	if cfg.ModelURL == "" {
-		return fmt.Errorf("model file %q missing and MODEL_URL is empty", cfg.ModelPath)
+		return permanent(fmt.Errorf("model file %q missing, too small or checksum-mismatched and MODEL_URL is empty", cfg.ModelPath))
 	}
+	return downloadModel(ctx, cfg, log)
+}
+
+func downloadModel(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	log.Info("downloading model", "url", cfg.ModelURL, "dest", cfg.ModelPath)
 	if err := os.MkdirAll(filepath.Dir(cfg.ModelPath), 0o755); err != nil {
-		return err
+		return permanent(fmt.Errorf("create model directory (read-only volume?): %w", err))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.ModelURL, nil)
 	if err != nil {
-		return err
+		return permanent(fmt.Errorf("model URL %q: %w", cfg.ModelURL, err))
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{
+		Transport: &http.Transport{
+			// Fail fast on a dead DNS/TLS endpoint instead of waiting for the
+			// 15-minute overall deadline.
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+		},
+	}
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("model download: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("model download: %s", resp.Status)
+		err := fmt.Errorf("model download: %s", resp.Status)
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			return permanent(err)
+		}
+		return err
 	}
 	tmp := cfg.ModelPath + ".tmp"
 	f, err := os.Create(tmp)
 	if err != nil {
-		return err
+		return permanent(fmt.Errorf("create %q (is MODEL_PATH on a read-only volume?): %w", tmp, err))
 	}
-	n, err := io.Copy(f, resp.Body)
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), resp.Body)
 	if err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err
 	}
 	// Reject trivially small payloads (e.g. HTML error pages with status 200).
-	if n < 1<<20 {
+	if n < minModelBytes {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return fmt.Errorf("model download: file too small (%d bytes)", n)
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if cfg.ModelSHA256 != "" && sum != cfg.ModelSHA256 {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return permanent(fmt.Errorf("model download: checksum mismatch (want %s, got %s)", cfg.ModelSHA256, sum))
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err
 	}
-	_ = f.Close()
-	if err := os.Rename(tmp, cfg.ModelPath); err != nil {
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	log.Info("model downloaded", "bytes", n)
+	if err := os.Rename(tmp, cfg.ModelPath); err != nil {
+		_ = os.Remove(tmp)
+		return permanent(fmt.Errorf("install model %q (read-only volume?): %w", cfg.ModelPath, err))
+	}
+	log.Info("model downloaded", "bytes", n, "sha256", sum)
 	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// applyContainerMemoryLimit derives a soft Go memory limit from the cgroup
+// limit when the operator did not set GOMEMLIMIT explicitly. This lets the GC
+// react before the kernel OOM killer under a container memory cap.
+func applyContainerMemoryLimit(log *slog.Logger) {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return
+	}
+	limit, ok := cgroupMemoryLimit()
+	if !ok {
+		return
+	}
+	soft := int64(float64(limit) * 0.9)
+	if soft <= 0 {
+		return
+	}
+	debug.SetMemoryLimit(soft)
+	log.Info("memory limit from cgroup", "cgroup_bytes", limit, "gomemlimit_bytes", soft)
+}
+
+func cgroupMemoryLimit() (int64, bool) {
+	for _, path := range []string{
+		"/sys/fs/cgroup/memory.max",                   // cgroup v2
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes", // cgroup v1
+	} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		s := strings.TrimSpace(string(raw))
+		if s == "" || s == "max" {
+			continue
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n <= 0 || n > 1<<60 {
+			continue // unlimited is reported as a huge sentinel
+		}
+		return n, true
+	}
+	return 0, false
 }
 
 func shortModelName(p string) string {

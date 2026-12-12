@@ -16,6 +16,7 @@
 |---|---|---|---|
 | `GET` | `/health` | ❌ jamais | Liveness — répond dès le boot |
 | `GET` | `/ready` | ❌ jamais | Readiness — `200` quand le modèle ORT + smoke test OK, sinon `503` |
+| `GET` | `/metrics` | ❌ jamais | Compteurs Prometheus minimaux (requêtes, détections, inférence, rejets) |
 | `GET` | `/v1/models` | ✅ si `API_KEY` | Liste les `.onnx` disponibles + modèle actif |
 | `POST` | `/v1/detect?min_conf=0.25&classes=...` | ✅ si `API_KEY` | Détection d'objets sur un snapshot JPEG/PNG |
 
@@ -34,7 +35,7 @@ Authorization: Bearer <clé>
 ```
 
 - Comparaison à temps constant.
-- `/health` et `/ready` ne demandent **jamais** d'auth.
+- `/health`, `/ready` et `/metrics` ne demandent **jamais** d'auth.
 - Échec → `401` + `{"error": "missing or invalid API key", "request_id": "..."}`.
 
 Exemples :
@@ -54,7 +55,7 @@ curl -H "Authorization: Bearer $API_KEY" -F image=@snap.jpg localhost:8080/v1/de
 
 ### 3.1 `request_id` / `X-Request-ID`
 
-- Chaque requête reçoit un ID hexadécimal aléatoire 16 octets (fallback timestamp si `rand` échoue).
+- Un `X-Request-ID` entrant est réutilisé s'il fait ≤ 128 caractères ASCII imprimables (utile pour corréler avec les logs du NVR). Sinon, un ID hexadécimal aléatoire 16 octets est généré (fallback timestamp si `rand` échoue).
 - Retourné **dans le header** `X-Request-ID` **et dans le corps JSON** (`request_id` sur `/v1/detect` et sur toutes les erreurs).
 - Repris dans les logs JSON structurés (`log/slog`) avec `method`, `path`, `status`, `duration_ms`.
 
@@ -116,9 +117,9 @@ curl -i localhost:8080/health
 
 ## 5. `GET /ready`
 
-Readiness. `503` tant que le pool de sessions ORT n'est pas chargé **et** que le smoke test de démarrage n'a pas réussi.
+Readiness. `503` tant que le pool de sessions ORT n'est pas chargé **et** que le smoke test de démarrage n'a pas réussi. Passe aussi à `503` au premier signal d'arrêt (`SIGTERM`/`SIGINT`) pour que les orchestrateurs cessent d'envoyer des requêtes pendant le drain.
 
-Chaîne de boot (`cmd/server/main.go`) : `ensureModel` (download `MODEL_URL` si besoin) → `detector.New` (`dlopen` + `learnLayout` par inférence dummy zéro) → `smokeDetect` (1 vraie inférence sur `/app/smoke.jpg` ou `tests/testdata/bus.jpg`, sinon gradient synthétique) → `MarkReady()`.
+Chaîne de boot (`cmd/server/main.go`) : `ensureModel` (download `MODEL_URL` si besoin, vérification `MODEL_SHA256`) → `detector.New` (`dlopen` + `learnLayout` par inférence dummy zéro) → `smokeDetect` (1 vraie inférence sur `/app/smoke.jpg` ou `tests/testdata/bus.jpg`, sinon gradient synthétique) → `MarkReady()`. Les erreurs transitoires (réseau, smoke test) sont réessayées jusqu'à 5 fois avec un backoff de 2 s à 60 s ; une erreur définitive (fichier/ORT absent, layout invalide) ou l'épuisement des tentatives quitte avec un code non nul pour que Docker redémarre le conteneur.
 
 **Requêtes :**
 
@@ -130,8 +131,16 @@ curl -i localhost:8080/ready    # 503 puis 200
 **Réponse `200` modèle prêt :**
 
 ```json
-{ "ready": true, "model": "yolo26n" }
+{
+  "ready": true,
+  "model": "yolo26n",
+  "layout": "raw+nms",
+  "pool_size": 4,
+  "ort_version": "1.30.0"
+}
 ```
+
+`layout`, `pool_size` et `ort_version` aident au diagnostic sans exposer de chemins. `layout` vaut `e2e`, `raw+nms` ou `raw-transposed+nms`.
 
 **Réponse `503` modèle pas prêt :**
 
@@ -140,6 +149,20 @@ curl -i localhost:8080/ready    # 503 puis 200
 ```
 
 > `model` = nom court dérivé de `MODEL_PATH` (basename sans extension, suffixe `-e2e` retiré). Ex. `/models/yolo26n.onnx` → `yolo26n`.
+
+### 5.1 `GET /metrics`
+
+Endpoint Prometheus textuel minimal, sans auth (comme `/health` et `/ready`) :
+
+```text
+yolo_api_requests_total{path="/v1/detect",status="200"} 12
+yolo_api_detections_total 34
+yolo_api_inference_seconds_total 1.234567
+yolo_api_rejections_total 2
+yolo_api_ready 1
+```
+
+Les chemins inconnus sont regroupés sous `path="other"` pour borner la cardinalité. `yolo_api_rejections_total` compte les `503` de délestage (file pleine, pool saturé, drain).
 
 ---
 
@@ -161,8 +184,9 @@ curl -H "X-API-Key: $API_KEY" localhost:8080/v1/models
 {
   "active": "yolo26n",
   "models": [
-    { "name": "yolo26n", "size_mb": 9.47 },
-    { "name": "yolo26s", "size_mb": 36.51 }
+    { "name": "yolo26n", "size_mb": 9.47, "active": true },
+    { "name": "yolo26n-e2e", "size_mb": 9.48, "active": false },
+    { "name": "yolo26s", "size_mb": 36.51, "active": false }
   ]
 }
 ```
@@ -171,9 +195,10 @@ Champs :
 
 | Champ | Type | Description |
 |---|---|---|
-| `active` | string | Nom court du modèle chargé (`shortModelName`) |
-| `models[].name` | string | Basename sans `.onnx` |
+| `active` | string | Nom court du modèle chargé (`shortModelName`, suffixe `-e2e` retiré) |
+| `models[].name` | string | Basename sans `.onnx` (suffixe `-e2e` conservé) |
 | `models[].size_mb` | number | Taille en Mio (`bytes / 2^20`) |
+| `models[].active` | bool | `true` pour le fichier exact chargé (comparaison de chemin absolu) |
 
 Les doublons (même chemin absolu) et les entrées non-fichiers sont ignorés.
 
@@ -237,7 +262,9 @@ Vérifiées avec `image.DecodeConfig` **avant** le décodage complet (`decodeIma
 | Total pixels max | `4096*4096` (`maxPixels`, ~16,7 MP / ~64 Mio RGBA 8 bits, ~128 Mio pour un PNG 16 bits) | `400 image dimensions WxH exceed limits (max 4096x4096)` |
 | Dimensions nulles | rejetées | idem |
 
-Le nombre de décodages simultanés est aussi borné (`decodeConcurrency = 2*min(POOL_SIZE,8)`, max 16) pour plafonner la mémoire.
+Le nombre de décodages simultanés est borné (`decodeConcurrency = 2*min(POOL_SIZE,8)`, max 16) pour plafonner la mémoire. Le sémaphore de décodage reste tenu jusqu'à la fin du letterbox, puis est libéré avant l'attente d'une session : l'image décodée ne survit pas dans la file.
+
+En amont, le nombre total de requêtes `/v1/detect` en cours est plafonné à `4 × POOL_SIZE` (`requestConcurrency`). Au-delà, la requête est refusée immédiatement avec `503` + `Retry-After: 5` sans lire le corps. La mémoire est donc strictement bornée (`4 × POOL_SIZE × (MAX_BODY_MB + image + tenseur)`), et une requête admise attend une session au plus 30 s (`poolWaitTimeout`).
 
 ### 7.4 Réponse `200`
 
@@ -269,21 +296,22 @@ Le nombre de décodages simultanés est aussi borné (`decodeConcurrency = 2*min
 | `detections` | array | Triées par `confidence` décroissante. `[]` (jamais `null`) si rien détecté. Cap 300 |
 | `detections[].class_id` | int | ID COCO `0..79` |
 | `detections[].label` | string | Nom COCO (ex. `person`) |
-| `detections[].confidence` | number `0..1` | Score filtré par `min_conf` |
-| `detections[].box` | object | Pixels espace image originale, `x_max > x_min`, `y_max > y_min`, clampés aux bords |
-| `detections[].box_norm` | object | Mêmes coords normalisées `0..1` (`x / width`, `y / height`) |
+| `detections[].confidence` | number `0..1` | Score filtré par `min_conf`, arrondi à 4 décimales |
+| `detections[].box` | object | Pixels espace image originale, `x_max > x_min`, `y_max > y_min`, clampés aux bords, arrondis à 2 décimales |
+| `detections[].box_norm` | object | Mêmes coords normalisées `0..1` (`x / width`, `y / height`), arrondies à 6 décimales |
 
 ### 7.5 Pipeline d'inférence (pour interpréter les résultats)
 
 `internal/detector/detector.go` :
 
-1. **Pré-traitement (Go pur)** : letterbox → `640x640` (ratio conservé, pad gris `114`), `float32` `0..1`, NCHW `[1,3,640,640]` (redimensionnement `ApproxBiLinear` via `golang.org/x/image/draw`).
+1. **Pré-traitement (Go pur)** : letterbox → `640x640` (ratio conservé, pad gris `114`), `float32` `0..1`, NCHW `[1,3,640,640]` (redimensionnement `ApproxBiLinear` via `golang.org/x/image/draw`). Les tampons RGBA et tenseur sont réutilisés via un `sync.Pool`.
 2. **Session ORT** : une session exclusive empruntée au pool (`SessionPool`, taille `POOL_SIZE`, défaut `GOMAXPROCS`). Sessions **non** partagées entre goroutines.
 3. **Layout auto-détecté** au démarrage par inférence dummy zéro :
    - e2e NMS-free `(1, N, 6)` = `[x1,y1,x2,y2,score,class_id]` → simple filtre score.
    - raw `(1, 4+nc, anchors)` ex. `(1,84,8400)` COCO → meilleur score par ancre + NMS gloutonne **par classe** (IoU `0.45`, plancher `0.01`, cap 300).
    - raw-transposé `(1, anchors, 4+nc)` ex. `(1,8400,84)` → même décodage + NMS que raw.
-4. **Post-traitement** : filtre `min_conf` (les valeurs `< 0.01` sont remontées à `0.01` pour borner le coût NMS en mode raw / raw-transposé) → filtre `classes` → suppression des `class_id` hors `0..79` → un-letterbox vers pixels originaux + clamp → suppression des boxes dégénérées → tri confiance décroissante → cap 300.
+   - un export raw-transposé à 2 classes `(1, anchors, 6)` est distingué d'un e2e `(1, N, 6)` en comparant `anchors` à la formule `(s/8)² + (s/16)² + (s/32)²`, ce qui lève l'ambiguïté pour les petits `IMG_SIZE`.
+4. **Post-traitement** : filtre `min_conf` (les valeurs `< 0.01` sont remontées à `0.01` pour borner le coût NMS en mode raw / raw-transposé) → filtre `classes` → suppression des `class_id` hors `0..79` (avertissement unique dans les logs) → un-letterbox vers pixels originaux + clamp → suppression des boxes dégénérées → tri confiance décroissante → cap 300 **après** le tri.
 
 Tailles/perf indicatives (CPU) : `n` FP32 ~10–15 Mo / ~23–39 ms, `s` FP32 ~35–45 Mo / ~60–87 ms.
 
@@ -292,7 +320,9 @@ Tailles/perf indicatives (CPU) : `n` FP32 ~10–15 Mo / ~23–39 ms, `s` FP32 ~3
 | Cas | Code | Corps |
 |---|---|---|
 | Modèle pas prêt (`ready=false` ou détecteur nil) | `503` | `{"error":"model not ready",...}` |
+| File de requêtes pleine (`4 × POOL_SIZE` en cours) | `503` + `Retry-After: 5` | `{"error":"server busy, try again",...}` |
 | Pool d'inférence saturé (attente > 30 s) | `503` + `Retry-After: 5` | `{"error":"server busy, try again",...}` |
+| Arrêt en cours (drain) | `503` + `Retry-After: 5` | `{"error":"server shutting down",...}` |
 | `min_conf=2` / `abc` | `400` | `{"error":"invalid min_conf \"2\" (must be 0..1)",...}` |
 | `classes=nope` | `400` | `{"error":"unknown class \"nope\"",...}` |
 | Octets non-image | `400` | `{"error":"bad image (jpeg/png required): ...",...}` |
@@ -304,8 +334,8 @@ Tailles/perf indicatives (CPU) : `n` FP32 ~10–15 Mo / ~23–39 ms, `s` FP32 ~3
 
 **Notes de comportement :**
 
-- **Annulation client (499)** : le contexte interrompt l'attente d'une session du pool, mais **pas** une inférence ORT déjà lancée (le binding ne supporte pas la terminaison en cours de run). Un client qui coupe la connexion fait donc revenir la requête, mais l'inférence en cours se termine avant d'être libérée.
-- **Labels** : la table COCO-80 est câblée en dur (`internal/yolo/coco.go`). Un modèle custom avec un autre nombre de classes verra ses `class_id ≥ 80` écartés et des labels potentiellement faux (un avertissement est journalisé au démarrage si le modèle n'a pas 80 classes).
+- **Annulation client (499)** : le contexte interrompt l'attente d'une session du pool, mais **pas** une inférence ORT déjà lancée (le binding ne supporte pas la terminaison en cours de run). Le code vérifie au moins `ctx.Err()` juste avant `Run` pour ne pas démarrer une inférence déjà abandonnée. Un client qui coupe la connexion fait donc revenir la requête, mais l'inférence en cours se termine avant d'être libérée.
+- **Labels** : la table COCO-80 est câblée en dur (`internal/yolo/coco.go`). Un modèle custom avec un autre nombre de classes verra ses `class_id ≥ 80` écartés et des labels potentiellement faux. Un avertissement est journalisé au démarrage si le modèle raw n'a pas 80 classes, et une fois à la première détection e2e hors table. Un fichier de labels configurable (`LABELS_PATH`) reste un travail futur : le binding purego n'expose pas la métadonnée `names` des exports Ultralytics.
 - **Valeurs non finies** : les scores/boîtes `NaN`/`Inf` éventuels du modèle sont filtrés ; une valeur non finie en sortie ne peut pas produire un corps JSON invalide.
 
 ---
@@ -408,25 +438,28 @@ defer resp.Body.Close()
 |---|---|---|---|---|
 | `ADDR` | `:8080` | `:8080` | — | écoute HTTP |
 | `MODEL_PATH` | `/models/yolo26n.onnx` | `/models/yolo26n.onnx` | fichier doit exister (ou `MODEL_URL`) | `model`, `/v1/models:active`, `/ready:model` |
-| `MODEL_URL` | vide | vide | — | download lazy si fichier manquant (timeout 15 min) |
-| `ORT_LIB_PATH` | `/usr/lib/libonnxruntime.so.1` | (image) | `.so` musl via apk | `dlopen` ; échec → `/ready` reste `503` |
+| `MODEL_URL` | vide | vide | — | download lazy si fichier manquant/corrompu (timeout 15 min, dial/TLS 10 s) |
+| `MODEL_SHA256` | vide | vide | 64 caractères hex | vérifié après téléchargement **et** sur un fichier déjà présent ; mismatch + `MODEL_URL` vide → erreur fatale |
+| `ORT_LIB_PATH` | `/usr/lib/libonnxruntime.so.1` | (image) | `.so` musl via apk | `dlopen` ; échec → exit non nul pour redémarrage Docker |
 | `IMG_SIZE` | `640` | `640` | `1..2048`, doit matcher l'export | taille letterbox ; mismatch → erreur dummy inference au boot |
 | `MIN_CONF` | `0.25` | `0.25` | `0..1` | défaut de `?min_conf=` |
-| `INTRA_THREADS` | `0` (=`max(1, GOMAXPROCS/POOL_SIZE)`) | `4` | `>= 0` | threads intra-op ORT par session |
-| `POOL_SIZE` | `0` (=`GOMAXPROCS`, respecte la limite CPU du conteneur) | `1` | `1..64` (`0` = auto) | sessions ORT concurrentes ; tuning `POOL_SIZE × INTRA_THREADS ≈ NumCPU` |
+| `INTRA_THREADS` | `0` (=`max(1, GOMAXPROCS/POOL_SIZE)`) | `0` | `>= 0` | threads intra-op ORT par session |
+| `POOL_SIZE` | `0` (=`GOMAXPROCS`, respecte la limite CPU du conteneur) | `0` | `1..64` (`0` = auto) | sessions ORT concurrentes ; tuning `POOL_SIZE × INTRA_THREADS ≈ NumCPU` |
 | `API_KEY` | vide (ouvert) | vide | — | si définie, exigée sur `/v1/*` |
 | `MAX_BODY_MB` | `8` | `8` | `1..64` | seuil `413` |
-| `LOG_LEVEL` | `info` | `debug` | `debug/info/warn/error` | logs JSON `slog` |
+| `LOG_LEVEL` | `info` | `info` | `debug/info/warn/error` | logs JSON `slog` |
 
 ---
 
 ## 11. Limites & notes d'exploitation
 
-- **CPU `amd64` uniquement**, Docker Alpine-edge (ORT musl depuis apk, pas de shim glibc). `CGO_ENABLED=0`.
-- **Modèles** : `yolo26n` baked dans l'image (`/models/`), `yolo26s` via mount `./models_custom:/models_custom:ro` + `MODEL_PATH=/models_custom/yolo26s.onnx`. Ne jamais monter par-dessus `/models` (masquerait le modèle baked).
-- **Concurrence** : pool de sessions ORT (`POOL_SIZE`) ; une requête = une session exclusive. Requête annulée → `499`.
-- **Pas de fichiers temp** : tout en mémoire, borné par `MAX_BODY_MB` + garde pixels.
-- **Santé Docker** : `HEALTHCHECK wget http://127.0.0.1:8080/health | grep '"status":"ok"'`.
+- **CPU `amd64` et `arm64`** (manifest multi-arch publié en CI), Docker Alpine-edge épinglé (ORT musl depuis apk, pas de shim glibc). `CGO_ENABLED=0`.
+- **Modèles** : `yolo26n` baked dans l'image (`/models/`), `yolo26s` via mount `./models_custom:/models_custom:ro` + `MODEL_PATH=/models_custom/yolo26s.onnx`. Ne jamais monter par-dessus `/models` (masquerait le modèle baked). Les fichiers `models_custom/*.onnx` ne sont pas versionnés.
+- **Concurrence** : pool de sessions ORT (`POOL_SIZE`) ; une requête = une session exclusive. Requête annulée → `499`. Au-delà de `4 × POOL_SIZE` requêtes en cours → `503` immédiat + `Retry-After`.
+- **Mémoire** : si `GOMEMLIMIT` n'est pas défini, une limite douce à 90 % de la limite cgroup est appliquée au GC (`debug.SetMemoryLimit`).
+- **Pas de fichiers temp** : tout en mémoire, borné par `MAX_BODY_MB` + garde pixels + file de requêtes bornée.
+- **Santé Docker** : `HEALTHCHECK wget http://127.0.0.1:8080/ready | grep '"ready":true'` (`start-period` 120 s). `/health` reste la liveness HTTP immédiate.
+- **Arrêt** : SIGTERM → `/ready` passe à `503`, les requêtes en file échouent en `503 server shutting down`, les inférences en cours terminent, puis le process quitte avec le code 0. Un timeout de drain est un avertissement, pas une erreur fatale ; un second signal force l'arrêt.
 - **Non-objectifs v1** : pas de tracking/ReID, pas d'ingest vidéo, pas de GPU/CUDA, pas d'INT8 par défaut, pas de modèle `s` baked.
 
 ---

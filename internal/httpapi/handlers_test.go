@@ -237,12 +237,25 @@ func TestModelsListsDir(t *testing.T) {
 	var resp struct {
 		Active string `json:"active"`
 		Models []struct {
-			Name string `json:"name"`
+			Name   string `json:"name"`
+			Active bool   `json:"active"`
 		} `json:"models"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
 	if resp.Active != "a" || len(resp.Models) != 2 {
 		t.Fatalf("bad models response: %+v", resp)
+	}
+	active := 0
+	for _, m := range resp.Models {
+		if m.Active {
+			active++
+			if m.Name != "a" {
+				t.Fatalf("wrong active model: %+v", m)
+			}
+		}
+	}
+	if active != 1 {
+		t.Fatalf("want exactly one active model, got %+v", resp.Models)
 	}
 	if strings.Contains(rec.Body.String(), dir) {
 		t.Fatalf("models response leaked an absolute path: %s", rec.Body.String())
@@ -318,5 +331,66 @@ func TestUnknownRouteJSON404(t *testing.T) {
 	var body map[string]string
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] == "" || body["request_id"] == "" {
 		t.Fatalf("want JSON error envelope, got %q (%v)", rec.Body.String(), err)
+	}
+}
+
+func TestClientRequestIDReused(t *testing.T) {
+	s, _ := testServer("", nil)
+	req := httptest.NewRequest(http.MethodGet, "/nope", nil)
+	req.Header.Set("X-Request-ID", "nvr-abc-123")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if got := rec.Header().Get("X-Request-ID"); got != "nvr-abc-123" {
+		t.Fatalf("response header=%q", got)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["request_id"] != "nvr-abc-123" {
+		t.Fatalf("body=%v err=%v", body, err)
+	}
+}
+
+func TestClientRequestIDControlCharsRejected(t *testing.T) {
+	s, _ := testServer("", nil)
+	req := httptest.NewRequest(http.MethodGet, "/nope", nil)
+	req.Header.Set("X-Request-ID", "bad\nid")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if got := rec.Header().Get("X-Request-ID"); got == "" || got == "bad\nid" {
+		t.Fatalf("unsafe request id was not replaced: %q", got)
+	}
+}
+
+func TestDetectRejectedWhenRequestSemaphoreFull(t *testing.T) {
+	s, _ := testServer("", &mockDetector{})
+	for i := 0; i < cap(s.reqSem); i++ {
+		s.reqSem <- struct{}{}
+	}
+	body, ct := multipartBody(t, "image", "a.png", testImage(t))
+	req := httptest.NewRequest(http.MethodPost, "/v1/detect", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("want 503 when full, got %d", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("missing Retry-After")
+	}
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	s, _ := testServer("", &mockDetector{})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status=%d", rec.Code)
+	}
+	for _, want := range []string{
+		"yolo_api_requests_total", "yolo_api_detections_total",
+		"yolo_api_inference_seconds_total", "yolo_api_rejections_total", "yolo_api_ready 1",
+	} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("metrics body missing %q:\n%s", want, rec.Body.String())
+		}
 	}
 }

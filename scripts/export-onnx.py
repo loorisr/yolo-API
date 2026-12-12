@@ -10,7 +10,7 @@ server auto-detects and serves without the NMS path.
 
 Usage (uv, no pip):
     uv run scripts/export-onnx.py --model yolo26n.pt --imgsz 640 --out models/yolo26n-e2e.onnx
-    MODEL_PATH=/models/yolo26n.onnx  # then bake/point at the e2e file
+    MODEL_PATH=/models/yolo26n-e2e.onnx  # then bake/point at the e2e file
 """
 import argparse
 import shutil

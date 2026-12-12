@@ -1,6 +1,8 @@
 package detector
 
 import (
+	"context"
+	"errors"
 	"image"
 	"image/color"
 	"testing"
@@ -44,6 +46,31 @@ func TestLetterboxTensorRange(t *testing.T) {
 		if v < 0 || v > 1 {
 			t.Fatalf("tensor[%d]=%v out of range", i, v)
 		}
+	}
+}
+
+func TestAnchorsForSize(t *testing.T) {
+	cases := map[int]int{
+		320:  2100,
+		640:  8400,
+		1280: 33600,
+	}
+	for size, want := range cases {
+		if got := anchorsForSize(size); got != want {
+			t.Fatalf("anchorsForSize(%d)=%d want %d", size, got, want)
+		}
+	}
+}
+
+func TestDetectPreparedRefusesAfterDrain(t *testing.T) {
+	d := &ORTDetector{
+		done:  make(chan struct{}),
+		drain: make(chan struct{}),
+	}
+	d.Drain()
+	in := &Input{buf: &inputBuffer{}}
+	if _, _, err := d.DetectPrepared(context.Background(), in, 0.25, nil); !errors.Is(err, ErrDraining) {
+		t.Fatalf("want ErrDraining, got %v", err)
 	}
 }
 

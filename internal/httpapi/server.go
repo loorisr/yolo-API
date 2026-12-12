@@ -32,6 +32,8 @@ type Server struct {
 	mux       *http.ServeMux
 	modelsDir []string
 	decodeSem chan struct{}
+	reqSem    chan struct{}
+	metrics   metrics
 }
 
 // decodeConcurrency bounds how many full image decodes run at once, to cap
@@ -47,14 +49,22 @@ func decodeConcurrency(poolSize int) int {
 	return 2 * n
 }
 
+// requestConcurrency bounds the total number of in-flight /v1/detect requests
+// so raw bodies, decoded images and tensors cannot pile up without limit.
+func requestConcurrency(poolSize int) int {
+	return 4 * max(1, poolSize)
+}
+
 // New builds the route table. SetDetector + MarkReady flip /ready to 200
 // once the ORT session pool is loaded (model loads in the background so
 // /health answers immediately).
 func New(cfg *config.Config, model string, log *slog.Logger, modelsDir []string) *Server {
 	s := &Server{cfg: cfg, model: model, log: log, mux: http.NewServeMux(), modelsDir: modelsDir,
-		decodeSem: make(chan struct{}, decodeConcurrency(cfg.PoolSize))}
+		decodeSem: make(chan struct{}, decodeConcurrency(cfg.PoolSize)),
+		reqSem:    make(chan struct{}, requestConcurrency(cfg.PoolSize))}
 	s.mux.HandleFunc("/health", s.handleHealth)
 	s.mux.HandleFunc("/ready", s.handleReady)
+	s.mux.HandleFunc("/metrics", s.handleMetrics)
 	s.mux.HandleFunc("/v1/models", s.requireAuth(s.handleModels))
 	s.mux.HandleFunc("/v1/detect", s.requireAuth(s.handleDetect))
 	// Unknown routes get the same JSON error envelope as everything else
@@ -81,6 +91,10 @@ func (s *Server) getDetector() detector.Detector {
 // MarkReady signals that the model is loaded.
 func (s *Server) MarkReady() { s.ready.Store(true) }
 
+// MarkUnready flips /ready to 503 during shutdown so orchestrators and load
+// balancers stop routing new requests while in-flight handlers drain.
+func (s *Server) MarkUnready() { s.ready.Store(false) }
+
 // Handler returns the full middleware chain.
 func (s *Server) Handler() http.Handler {
 	return s.withRequestID(s.recover(s.mux))
@@ -103,12 +117,16 @@ func newRequestID() string {
 
 func (s *Server) withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := newRequestID()
+		id := clientRequestID(r.Header.Get("X-Request-ID"))
+		if id == "" {
+			id = newRequestID()
+		}
 		w.Header().Set("X-Request-ID", id)
 		ctx := context.WithValue(r.Context(), requestIDKey, id)
 		t0 := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r.WithContext(ctx))
+		s.metrics.observeRequest(r.URL.Path, rec.status)
 		lvl := slog.LevelInfo
 		if r.URL.Path == "/health" || r.URL.Path == "/ready" {
 			lvl = slog.LevelDebug // probes would otherwise flood the logs
@@ -117,6 +135,22 @@ func (s *Server) withRequestID(next http.Handler) http.Handler {
 			"request_id", id, "method", r.Method, "path", r.URL.Path,
 			"status", rec.status, "duration_ms", float64(time.Since(t0).Microseconds())/1000.0)
 	})
+}
+
+// clientRequestID accepts a short printable-ASCII X-Request-ID from the caller
+// (e.g. an NVR correlation id) and rejects anything that could inject control
+// characters into logs or responses.
+func clientRequestID(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 128 {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] > 0x7e {
+			return ""
+		}
+	}
+	return v
 }
 
 // statusRecorder captures the status code for access logs and guards against a
@@ -143,10 +177,19 @@ func (rec *statusRecorder) Write(b []byte) (int, error) {
 	return rec.ResponseWriter.Write(b)
 }
 
+// Unwrap exposes the original ResponseWriter to http.ResponseController so
+// Flush/SetWriteDeadline and friends keep working through the wrapper.
+func (rec *statusRecorder) Unwrap() http.ResponseWriter { return rec.ResponseWriter }
+
 func (s *Server) recover(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
+				// http.ErrAbortHandler is a deliberate abort (client gone,
+				// ResponseWriter misuse); the standard library re-panics it.
+				if rec == http.ErrAbortHandler {
+					panic(rec)
+				}
 				s.log.Error("panic", "request_id", requestID(r), "panic", rec, "stack", string(debug.Stack()))
 				writeError(w, r, http.StatusInternalServerError, "internal error")
 			}
@@ -157,7 +200,7 @@ func (s *Server) recover(next http.Handler) http.Handler {
 
 // requireAuth enforces API_KEY on /v1/* when set. Empty key = open (LAN).
 // Accepts X-API-Key or Authorization: Bearer, compared in constant time.
-// /health and /ready never require auth (registered without this wrapper).
+// /health, /ready and /metrics never require auth (registered without this wrapper).
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.APIKey == "" {

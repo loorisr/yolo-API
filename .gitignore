@@ -30,3 +30,6 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Custom ONNX models are user-provided and mounted at runtime, not versioned.
+models_custom/*.onnx

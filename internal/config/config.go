@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"math"
@@ -16,6 +17,7 @@ type Config struct {
 	Addr         string
 	ModelPath    string
 	ModelURL     string
+	ModelSHA256  string
 	ORTLibPath   string
 	ImgSize      int
 	MinConf      float64
@@ -60,11 +62,12 @@ func getfloat(key string, def float64) (float64, error) {
 // Load parses the environment into a Config, applying the documented defaults.
 func Load() (*Config, error) {
 	c := &Config{
-		Addr:       getenv("ADDR", ":8080"),
-		ModelPath:  getenv("MODEL_PATH", "/models/yolo26n.onnx"),
-		ModelURL:   getenv("MODEL_URL", ""),
-		ORTLibPath: getenv("ORT_LIB_PATH", "/usr/lib/libonnxruntime.so.1"),
-		APIKey:     getenv("API_KEY", ""),
+		Addr:        getenv("ADDR", ":8080"),
+		ModelPath:   getenv("MODEL_PATH", "/models/yolo26n.onnx"),
+		ModelURL:    getenv("MODEL_URL", ""),
+		ModelSHA256: strings.ToLower(strings.TrimSpace(getenv("MODEL_SHA256", ""))),
+		ORTLibPath:  getenv("ORT_LIB_PATH", "/usr/lib/libonnxruntime.so.1"),
+		APIKey:      getenv("API_KEY", ""),
 	}
 	var err error
 	if c.ImgSize, err = getint("IMG_SIZE", 640); err != nil {
@@ -113,6 +116,14 @@ func Load() (*Config, error) {
 	}
 	if c.MaxBodyMB <= 0 || c.MaxBodyMB > 64 {
 		return nil, fmt.Errorf("invalid MAX_BODY_MB=%d (must be 1..64)", c.MaxBodyMB)
+	}
+	if c.ModelSHA256 != "" {
+		if len(c.ModelSHA256) != 64 {
+			return nil, fmt.Errorf("invalid MODEL_SHA256: want 64 hex characters, got %d", len(c.ModelSHA256))
+		}
+		if _, err := hex.DecodeString(c.ModelSHA256); err != nil {
+			return nil, fmt.Errorf("invalid MODEL_SHA256: %w", err)
+		}
 	}
 	if c.IntraThreads == 0 {
 		// Split the cores across sessions. Leaving 0 would let ORT give every

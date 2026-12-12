@@ -11,13 +11,16 @@ services:
       # MODEL_PATH=/models_custom/yolo26s.onnx (see SPEC §7).
       MODEL_PATH: ${MODEL_PATH:-/models/yolo26n.onnx}
       MODEL_URL: ${MODEL_URL:-}
+      # Optional sha256 of the model file, verified after download and on boot.
+      MODEL_SHA256: ${MODEL_SHA256:-}
       IMG_SIZE: ${IMG_SIZE:-640}
       MIN_CONF: ${MIN_CONF:-0.25}
-      INTRA_THREADS: ${INTRA_THREADS:-4}
-      POOL_SIZE: ${POOL_SIZE:-1}
+      # 0 = auto: split GOMAXPROCS (cgroup-aware) across the pool.
+      INTRA_THREADS: ${INTRA_THREADS:-0}
+      POOL_SIZE: ${POOL_SIZE:-0}
       API_KEY: ${API_KEY:-}
       MAX_BODY_MB: ${MAX_BODY_MB:-8}
-      LOG_LEVEL: ${LOG_LEVEL:-debug}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
     ports:
       - "8080:8080"
     # Custom/override models only — never mount over /models (baked n lives there).
