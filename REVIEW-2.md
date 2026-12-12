@@ -386,3 +386,51 @@ signalés explicitement.
 - **Terminaison d'une inférence en cours** : le binding ne supporte pas
   `RunOptionsSetTerminate` ; seule la vérification `ctx.Err()` avant `Run` a
   été ajoutée.
+
+---
+
+## 6. Vérification de la passe de correction
+
+Une relecture du commit `5f3ca3e` (« appliquer les correctifs de la revue
+n°2 ») a été faite. Le code Go est correct sur les points sensibles :
+
+- le tenseur ORT est libéré avant que le tampon retourne au `sync.Pool`
+  (ordre des `defer`) ;
+- le letterbox sur canevas réutilisé respecte `Stride` et réécrit tout le
+  tenseur ;
+- `releaseDecode` est idempotent (`sync.OnceFunc`) ;
+- la session est rendue au pool quand le drain est détecté après
+  l'acquisition.
+
+Quatre régressions ont été trouvées et corrigées :
+
+| # | Problème | Correction |
+|---|---|---|
+| 6.1 | **Course sur `/ready` à l'arrêt** (`cmd/server/main.go`). `MarkUnready()` était appelé avant de prendre `activeMu`. Un chargeur qui terminait entre-temps voyait `shuttingDown == false` et appelait `MarkReady()` : `/ready` restait alors à 200 pendant tout le drain. | `MarkUnready()` est appelé sous `activeMu`, après `shuttingDown = true`. |
+| 6.2 | **CI : nom d'image en majuscules.** Les refs `ci-amd64-*` / `ci-arm64-*` étaient construites depuis `github.repository` (`loorisr/yolo-API`). Docker refuse les noms de dépôt en majuscules, donc `docker tag`, `docker push` et le build arm64 auraient échoué à chaque push sur `main`. Avant, `metadata-action` mettait les noms en minuscules. | Une étape `img` calcule le nom en minuscules (`${IMAGE_NAME,,}`), utilisé pour toutes les refs construites à la main. |
+| 6.3 | **CI : labels OCI perdus et cache amd64 jamais écrit.** Les builds n'avaient plus `labels:`. Or `org.opencontainers.image.source` lie le paquet GHCR au dépôt. Le build amd64 avait aussi `cache-from` sans `cache-to`. | `labels:` ajouté aux deux builds. Le cache GHA est séparé par architecture (`scope=amd64` / `scope=arm64`), ce qui évite qu'un build écrase l'index de l'autre. |
+| 6.4 | **CI : injection shell possible.** `${{ steps.meta.outputs.tags }}` était interpolé directement dans le script. Les tags viennent des noms de ref, qui peuvent contenir `$(…)`. | Les valeurs passent par `env:` (`TAGS`, `AMD64_REF`, `IMAGE`). |
+
+Points relevés mais laissés en l'état :
+
+- **`onnxruntime=1.30.0-r0` épinglé sur edge.** Alpine ne garde pas les
+  anciennes versions d'un paquet. Le build échouera donc franchement à la
+  prochaine montée d'ORT sur edge, et l'épinglage devra être mis à jour à la
+  main ou par Renovate. Le digest de l'image n'épingle pas l'index `apk`.
+  L'échec explicite reste préférable à une casse silencieuse. La version a
+  été vérifiée : c'est bien celle de l'index edge actuel. La mention
+  `1.31.1-r0` en §2.4 était erronée.
+- **`GOMEMLIMIT` à 90 % de la limite cgroup.** Le calcul ne tient pas compte
+  de la mémoire native d'ORT (poids, arènes), qui échappe au GC de Go. Le
+  réglage n'est pas nuisible, mais il agit tard. Une marge plus large, de
+  70 à 75 %, serait plus efficace si des OOM apparaissent.
+- **Tags temporaires `ci-amd64-<run>` / `ci-arm64-<run>`.** Ils s'accumulent
+  dans GHCR. Une règle de nettoyage des versions non taguées ou `ci-*` est
+  à prévoir.
+- **Panique `http.ErrAbortHandler` relancée.** La requête n'apparaît alors
+  ni dans le log d'accès ni dans `/metrics`. C'est le comportement voulu par
+  la bibliothèque standard.
+
+Vérifications après correction : `gofmt`, `go vet ./...` et
+`go test -race ./...` passent. Le workflow CI n'a pas pu être exécuté en
+local : il sera validé au prochain push.

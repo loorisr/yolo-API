@@ -72,6 +72,12 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Docker refuses upper-case repository names (github.repository keeps
+      # the repo's case); metadata-action lowercases its own tags, the
+      # hand-built ci-* refs below must use this lowercased name.
+      - name: Lowercase image name
+        id: img
+        run: echo "name=${REGISTRY}/${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
@@ -89,7 +95,9 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: yolo-api:ci
-          cache-from: type=gha
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=amd64
+          cache-to: type=gha,scope=amd64,mode=max
       - name: Smoke test the image
         run: |
           docker run -d --name yolo-api -p 8080:8080 yolo-api:ci
@@ -102,7 +110,7 @@ jobs:
         if: github.event_name != 'pull_request'
         id: amd64
         run: |
-          ref="$REGISTRY/$IMAGE_NAME:ci-amd64-${GITHUB_RUN_ID}"
+          ref="${{ steps.img.outputs.name }}:ci-amd64-${GITHUB_RUN_ID}"
           docker tag yolo-api:ci "$ref"
           docker push "$ref"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -115,14 +123,21 @@ jobs:
           platforms: linux/arm64
           push: true
           provenance: false
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:ci-arm64-${{ github.run_id }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ steps.img.outputs.name }}:ci-arm64-${{ github.run_id }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=arm64
+          cache-to: type=gha,scope=arm64,mode=max
       - name: Publish multi-arch tags
         if: github.event_name != 'pull_request'
+        # Expressions go through env, not inline in the script: tags derive
+        # from ref names, which may contain shell metacharacters.
+        env:
+          AMD64_REF: ${{ steps.amd64.outputs.ref }}
+          IMAGE: ${{ steps.img.outputs.name }}
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          arm="$REGISTRY/$IMAGE_NAME:ci-arm64-${GITHUB_RUN_ID}"
+          arm="${IMAGE}:ci-arm64-${GITHUB_RUN_ID}"
           while IFS= read -r tag; do
             [ -z "$tag" ] && continue
-            docker buildx imagetools create -t "$tag" "${{ steps.amd64.outputs.ref }}" "$arm"
-          done <<< "${{ steps.meta.outputs.tags }}"
+            docker buildx imagetools create -t "$tag" "$AMD64_REF" "$arm"
+          done <<< "$TAGS"
