@@ -56,6 +56,15 @@ paths:
                   model:
                     type: string
                     example: yolo26n
+                  layout:
+                    type: string
+                    example: raw+nms
+                  pool_size:
+                    type: integer
+                    example: 4
+                  ort_version:
+                    type: string
+                    example: 1.30.0
         '503':
           description: model not ready
           headers:
@@ -70,6 +79,23 @@ paths:
                   ready:
                     type: boolean
                     example: false
+        '405':
+          description: method not allowed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /metrics:
+    get:
+      security: []
+      summary: Minimal Prometheus metrics (open)
+      responses:
+        '200':
+          description: Prometheus text exposition
+          content:
+            text/plain:
+              schema:
+                type: string
         '405':
           description: method not allowed
           content:
@@ -103,6 +129,9 @@ paths:
                           type: string
                         size_mb:
                           type: number
+                        active:
+                          type: boolean
+                          description: True for the exact model file currently loaded.
         '401':
           description: missing/invalid API key
           content:

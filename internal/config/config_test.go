@@ -2,6 +2,7 @@ package config
 
 import (
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -73,6 +74,20 @@ func TestInvalidPoolSize(t *testing.T) {
 		t.Setenv("POOL_SIZE", v)
 		if _, err := Load(); err == nil {
 			t.Fatalf("want error for POOL_SIZE=%s", v)
+		}
+	}
+}
+
+func TestModelSHA256Validation(t *testing.T) {
+	t.Setenv("MODEL_SHA256", strings.Repeat("a", 64))
+	c, err := Load()
+	if err != nil || c.ModelSHA256 != strings.Repeat("a", 64) {
+		t.Fatalf("valid checksum rejected: %+v, %v", c, err)
+	}
+	for _, v := range []string{"abc", strings.Repeat("z", 64)} {
+		t.Setenv("MODEL_SHA256", v)
+		if _, err := Load(); err == nil {
+			t.Fatalf("want error for MODEL_SHA256=%q", v)
 		}
 	}
 }

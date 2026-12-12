@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"yolo-api/internal/detector"
 	"yolo-api/internal/yolo"
@@ -55,6 +56,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+// handleMetrics exposes a minimal Prometheus text endpoint (no auth, like the
+// health probes) with request/status counts, detections, inference time and
+// load-shedding rejections.
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	s.metrics.write(w, s.ready.Load())
+}
+
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
@@ -65,7 +79,16 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ready": true, "model": s.model})
+	resp := map[string]any{"ready": true, "model": s.model}
+	if det := s.getDetector(); det != nil {
+		if info, ok := det.(interface{ Info() detector.Info }); ok {
+			i := info.Info()
+			resp["layout"] = i.Layout
+			resp["pool_size"] = i.PoolSize
+			resp["ort_version"] = i.ORTVersion
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -79,6 +102,11 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	type entry struct {
 		Name   string  `json:"name"`
 		SizeMB float64 `json:"size_mb"`
+		Active bool    `json:"active"`
+	}
+	activePath, err := filepath.Abs(s.cfg.ModelPath)
+	if err != nil {
+		activePath = s.cfg.ModelPath
 	}
 	seen := map[string]bool{}
 	models := []entry{}
@@ -96,7 +124,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		name := strings.TrimSuffix(filepath.Base(abs), filepath.Ext(abs))
-		models = append(models, entry{Name: name, SizeMB: float64(st.Size()) / (1 << 20)})
+		models = append(models, entry{Name: name, SizeMB: float64(st.Size()) / (1 << 20), Active: abs == activePath})
 	}
 	for _, dir := range s.modelsDir {
 		files, _ := filepath.Glob(filepath.Join(dir, "*.onnx"))
@@ -122,6 +150,19 @@ func (s *Server) handleDetect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusServiceUnavailable, "model not ready")
 		return
 	}
+	// Bound in-flight requests before reading the body: each one holds up to
+	// MAX_BODY_MB plus a decoded image and a ~4.7 MiB tensor. Rejecting
+	// immediately keeps memory strictly bounded and avoids queueing past the
+	// HTTP WriteTimeout.
+	select {
+	case s.reqSem <- struct{}{}:
+		defer func() { <-s.reqSem }()
+	default:
+		s.metrics.observeRejection()
+		w.Header().Set("Retry-After", "5")
+		writeError(w, r, http.StatusServiceUnavailable, "server busy, try again")
+		return
+	}
 	minConf, err := queryMinConf(r, s.cfg.MinConf)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
@@ -136,7 +177,7 @@ func (s *Server) handleDetect(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return // response already written
 	}
-	img, err := s.decodeImage(r.Context(), raw)
+	img, releaseDecode, err := s.decodeImage(r.Context(), raw)
 	if err != nil {
 		if r.Context().Err() != nil {
 			writeError(w, r, 499, "client closed request")
@@ -145,16 +186,38 @@ func (s *Server) handleDetect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
+	defer releaseDecode()
+
 	b := img.Bounds()
 	width, height := b.Dx(), b.Dy()
-	dets, inferMs, err := det.Detect(r.Context(), img, float32(minConf), classSet)
+	var dets []detector.Detection
+	var inferMs float64
+	if pd, ok := det.(detector.PreparedDetector); ok {
+		// Hold the decode semaphore through the letterbox, then release it
+		// before waiting for an ORT session: the full-size decoded image and
+		// the RGBA canvas must not stay alive in the queue.
+		in, perr := pd.Preprocess(img)
+		releaseDecode()
+		img = nil
+		if perr != nil {
+			writeError(w, r, http.StatusBadRequest, perr.Error())
+			return
+		}
+		dets, inferMs, err = pd.DetectPrepared(r.Context(), in, float32(minConf), classSet)
+	} else {
+		dets, inferMs, err = det.Detect(r.Context(), img, float32(minConf), classSet)
+		releaseDecode()
+		img = nil
+	}
 	if err != nil {
 		if errors.Is(err, detector.ErrPoolBusy) {
+			s.metrics.observeRejection()
 			w.Header().Set("Retry-After", "5")
 			writeError(w, r, http.StatusServiceUnavailable, "server busy, try again")
 			return
 		}
-		if errors.Is(err, detector.ErrClosed) {
+		if errors.Is(err, detector.ErrClosed) || errors.Is(err, detector.ErrDraining) {
+			s.metrics.observeRejection()
 			w.Header().Set("Retry-After", "5")
 			writeError(w, r, http.StatusServiceUnavailable, "server shutting down")
 			return
@@ -170,6 +233,7 @@ func (s *Server) handleDetect(w http.ResponseWriter, r *http.Request) {
 	if dets == nil {
 		dets = []detector.Detection{}
 	}
+	s.metrics.observeDetect(len(dets), inferMs)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"model": s.model, "width": width, "height": height,
 		"inference_ms": inferMs, "request_id": requestID(r), "detections": dets,
@@ -301,30 +365,32 @@ func isTooLarge(err error) bool {
 // decodeImage validates dimensions with image.DecodeConfig (header-only) before
 // the full decode, so decompression bombs are rejected without ever allocating
 // the full pixel buffer. Concurrent full decodes are bounded to cap peak memory.
-// The semaphore wait respects ctx cancellation so a disconnected client cannot
-// hold the gate.
-func (s *Server) decodeImage(ctx context.Context, raw []byte) (image.Image, error) {
+// The returned release func is idempotent and must be called once the image has
+// been letterboxed; the semaphore wait respects ctx cancellation so a
+// disconnected client cannot hold the gate.
+func (s *Server) decodeImage(ctx context.Context, raw []byte) (image.Image, func(), error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
-		return nil, fmt.Errorf("bad image (jpeg/png required): %w", err)
+		return nil, func() {}, fmt.Errorf("bad image (jpeg/png required): %w", err)
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxDimension || cfg.Height > maxDimension {
-		return nil, fmt.Errorf("image dimensions %dx%d exceed limits (max %dx%d)",
+		return nil, func() {}, fmt.Errorf("image dimensions %dx%d exceed limits (max %dx%d)",
 			cfg.Width, cfg.Height, maxDimension, maxDimension)
 	}
 	if int64(cfg.Width)*int64(cfg.Height) > maxPixels {
-		return nil, fmt.Errorf("image dimensions %dx%d exceed limits (max %dx%d)",
+		return nil, func() {}, fmt.Errorf("image dimensions %dx%d exceed limits (max %dx%d)",
 			cfg.Width, cfg.Height, maxDimension, maxDimension)
 	}
 	select {
 	case s.decodeSem <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, func() {}, ctx.Err()
 	}
-	defer func() { <-s.decodeSem }()
+	release := sync.OnceFunc(func() { <-s.decodeSem })
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
-		return nil, fmt.Errorf("bad image (jpeg/png required): %w", err)
+		release()
+		return nil, func() {}, fmt.Errorf("bad image (jpeg/png required): %w", err)
 	}
-	return img, nil
+	return img, release, nil
 }

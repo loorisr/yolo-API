@@ -59,6 +59,10 @@ var ErrPoolBusy = errors.New("inference pool busy")
 // ErrClosed is returned by Detect once the detector has been closed.
 var ErrClosed = errors.New("detector closed")
 
+// ErrDraining is returned by Detect while the detector is draining: new work
+// is refused immediately but in-flight inference is allowed to finish.
+var ErrDraining = errors.New("detector draining")
+
 // finite reports whether v is neither NaN nor ±Inf.
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
@@ -111,8 +115,59 @@ type ORTDetector struct {
 	intra      int
 	log        *slog.Logger
 	done       chan struct{}
+	drain      chan struct{}
 	closeOnce  sync.Once
+	drainOnce  sync.Once
 	closeErr   error
+
+	// unknownClassOnce keeps the custom-model warning to one log line.
+	unknownClassOnce sync.Once
+	// inputPool reuses the letterbox tensor (~4.7 MiB) and RGBA canvas
+	// (~1.2 MiB) across requests to reduce GC pressure under load.
+	inputPool sync.Pool
+}
+
+// Info is a snapshot of the detector's runtime properties for /ready.
+type Info struct {
+	Model      string `json:"model"`
+	Layout     string `json:"layout"`
+	PoolSize   int    `json:"pool_size"`
+	ORTVersion string `json:"ort_version"`
+}
+
+// Info returns diagnostic details safe to expose over HTTP.
+func (d *ORTDetector) Info() Info {
+	return Info{
+		Model:      d.modelName,
+		Layout:     d.layout.String(),
+		PoolSize:   cap(d.pool),
+		ORTVersion: d.Version(),
+	}
+}
+
+// inputBuffer is one pooled preprocessing buffer pair.
+type inputBuffer struct {
+	rgba *image.RGBA
+	data []float32
+}
+
+// Input is a preprocessed network input tensor. It must be passed to
+// DetectPrepared, which returns the underlying buffer to the pool.
+type Input struct {
+	data          []float32
+	scale         float64
+	padX          float64
+	padY          float64
+	width, height int
+	buf           *inputBuffer
+}
+
+// PreparedDetector is implemented by detectors that can split preprocessing
+// from inference. The HTTP layer uses it to release its decode semaphore as
+// soon as the letterbox is done, before waiting for a session.
+type PreparedDetector interface {
+	Preprocess(img image.Image) (*Input, error)
+	DetectPrepared(ctx context.Context, in *Input, minConf float32, classes map[int]bool) (dets []Detection, inferMs float64, err error)
 }
 
 // ModelName returns the short model name (e.g. "yolo26n").
@@ -146,6 +201,13 @@ func New(modelPath, libPath string, imgSize, poolSize, intraThreads int, log *sl
 		intra:     intraThreads,
 		log:       log,
 		done:      make(chan struct{}),
+		drain:     make(chan struct{}),
+	}
+	d.inputPool.New = func() any {
+		return &inputBuffer{
+			rgba: image.NewRGBA(image.Rect(0, 0, imgSize, imgSize)),
+			data: make([]float32, 3*imgSize*imgSize),
+		}
 	}
 	opts := &ort.SessionOptions{IntraOpNumThreads: intraThreads}
 	probe, err := rt.NewSession(env, modelPath, opts)
@@ -232,20 +294,24 @@ func (d *ORTDetector) learnLayout(s *ort.Session) error {
 		return fmt.Errorf("unexpected output shape %v (want [1,N,6] or [1,4+nc,A])", shape)
 	}
 	d1, d2 := int(shape[1]), int(shape[2])
-	// e2e NMS-free: [1,N,6] with N bounded (typically <= 300). The check on
-	// d1 guards against misreading a raw [1,6,A] model (nc=2) as e2e.
+	// e2e NMS-free: [1,N,6] with N bounded (typically <= 300). A raw
+	// transposed export for a 2-class model is also [1,A,6], where A is the
+	// anchor count derived from IMG_SIZE; comparing d1 to that formula lifts
+	// the ambiguity that a plain "d1 <= 4096" heuristic has at small sizes.
 	if d2 == 6 && d1 != 6 {
-		if d1 <= 0 || d1 > 4096 {
+		if d1 == anchorsForSize(d.imgSize) {
+			d.layout = layoutRawTransposed
+			d.numClasses = 2
+			d.numAnchors = d1
+			d.maxDet = maxDetections
+		} else if d1 > 0 && d1 <= 4096 {
+			d.layout = layoutE2E
+			d.maxDet = d1
+			d.numClasses = len(yolo.Labels)
+		} else {
 			return fmt.Errorf("unexpected e2e output shape %v", shape)
 		}
-		d.layout = layoutE2E
-		d.maxDet = d1
-		d.numClasses = len(yolo.Labels)
-		return nil
-	}
-	// raw: standard [1,4+nc,A] or transposed [1,A,4+nc]. Disambiguate by
-	// which axis is small (4+nc <= 256) and which is large (anchors).
-	if d1 >= 5 && d1 <= 260 && d2 >= 100 && d2 <= 200000 {
+	} else if d1 >= 5 && d1 <= 260 && d2 >= 100 && d2 <= 200000 {
 		d.layout = layoutRaw
 		d.numClasses = d1 - 4
 		d.numAnchors = d2
@@ -268,27 +334,73 @@ func (d *ORTDetector) learnLayout(s *ort.Session) error {
 	return nil
 }
 
+// anchorsForSize returns the number of YOLO anchors for a square input:
+// (s/8)^2 + (s/16)^2 + (s/32)^2. It disambiguates a 2-class raw-transposed
+// export (1,anchors,6) from an e2e export (1,N,6).
+func anchorsForSize(size int) int {
+	n8, n16, n32 := size/8, size/16, size/32
+	return n8*n8 + n16*n16 + n32*n32
+}
+
 // Detect runs inference on img, filters by minConf and classes, and returns
 // detections in original-image pixel coordinates plus normalized boxes.
 func (d *ORTDetector) Detect(ctx context.Context, img image.Image, minConf float32, classes map[int]bool) ([]Detection, float64, error) {
-	origW, origH := img.Bounds().Dx(), img.Bounds().Dy()
-	if origW <= 0 || origH <= 0 {
-		return nil, 0, fmt.Errorf("empty image")
+	in, err := d.Preprocess(img)
+	if err != nil {
+		return nil, 0, err
 	}
-	// Preprocess BEFORE waiting for a session: a request queued behind a busy
-	// pool then only holds the fixed-size input tensor, not the full decoded
-	// image (up to tens of MB each), and the session is never held idle while
-	// the CPU letterboxes. Note: this stage is not bounded by the pool size,
-	// so under a burst every queued request letterboxes concurrently (and
-	// holds its ~4.7 MiB tensor); bounding in-flight requests is the real fix.
-	data, scale, padX, padY := letterbox(img, d.imgSize)
-	img = nil // let the GC reclaim the decoded image while we queue
+	return d.DetectPrepared(ctx, in, minConf, classes)
+}
 
-	// Check done first: if a session is free AND the detector is closed, the
-	// select below would pick at random.
+// Preprocess letterboxes img into the pooled network tensor. The caller must
+// pass the returned Input to DetectPrepared to return the buffer to the pool.
+func (d *ORTDetector) Preprocess(img image.Image) (*Input, error) {
+	if img == nil {
+		return nil, fmt.Errorf("empty image")
+	}
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return nil, fmt.Errorf("empty image")
+	}
+	buf := d.inputPool.Get().(*inputBuffer)
+	if len(buf.data) != 3*d.imgSize*d.imgSize {
+		buf.data = make([]float32, 3*d.imgSize*d.imgSize)
+	}
+	if buf.rgba == nil || buf.rgba.Bounds() != image.Rect(0, 0, d.imgSize, d.imgSize) {
+		buf.rgba = image.NewRGBA(image.Rect(0, 0, d.imgSize, d.imgSize))
+	}
+	data, scale, padX, padY := letterboxInto(img, d.imgSize, buf.rgba, buf.data)
+	return &Input{
+		data: data, scale: scale, padX: padX, padY: padY,
+		width: b.Dx(), height: b.Dy(), buf: buf,
+	}, nil
+}
+
+// releaseInput returns a preprocessing buffer to the pool.
+func (d *ORTDetector) releaseInput(in *Input) {
+	if in == nil || in.buf == nil {
+		return
+	}
+	buf := in.buf
+	in.buf = nil
+	d.inputPool.Put(buf)
+}
+
+// DetectPrepared runs inference on an Input produced by Preprocess.
+func (d *ORTDetector) DetectPrepared(ctx context.Context, in *Input, minConf float32, classes map[int]bool) ([]Detection, float64, error) {
+	if in == nil || in.buf == nil {
+		return nil, 0, fmt.Errorf("invalid input")
+	}
+	defer d.releaseInput(in)
+	data, scale, padX, padY := in.data, in.scale, in.padX, in.padY
+
+	// Check done/draining first: if a session is free AND the detector is
+	// closed or draining, the select below would pick at random.
 	select {
 	case <-d.done:
 		return nil, 0, ErrClosed
+	case <-d.drain:
+		return nil, 0, ErrDraining
 	default:
 	}
 	var s *ort.Session
@@ -300,6 +412,8 @@ func (d *ORTDetector) Detect(ctx context.Context, img image.Image, minConf float
 		return nil, 0, ctx.Err()
 	case <-d.done:
 		return nil, 0, ErrClosed
+	case <-d.drain:
+		return nil, 0, ErrDraining
 	case <-timer.C:
 		return nil, 0, ErrPoolBusy
 	}
@@ -318,6 +432,18 @@ func (d *ORTDetector) Detect(ctx context.Context, img image.Image, minConf float
 			}
 		}
 	}()
+	// A request that was queued when Drain was called must not start new
+	// inference; requests already inside Run are unaffected.
+	select {
+	case <-d.drain:
+		return nil, 0, ErrDraining
+	default:
+	}
+	// The purego binding ignores ctx inside Run; at least avoid starting an
+	// inference when the client has already disconnected.
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 
 	tensor, err := ort.NewTensorValue(d.rt, data, []int64{1, 3, int64(d.imgSize), int64(d.imgSize)})
 	if err != nil {
@@ -366,6 +492,7 @@ func (d *ORTDetector) Detect(ctx context.Context, img image.Image, minConf float
 	}
 
 	dets := make([]Detection, 0, len(raw))
+	origW, origH := in.width, in.height
 	wf, hf := float64(origW), float64(origH)
 	for _, r := range raw {
 		if !finite(float64(r.score)) || !finite(float64(r.x1)) || !finite(float64(r.y1)) ||
@@ -379,32 +506,49 @@ func (d *ORTDetector) Detect(ctx context.Context, img image.Image, minConf float
 			continue
 		}
 		if r.classID < 0 || r.classID >= len(yolo.Labels) {
+			d.unknownClassOnce.Do(func() {
+				d.log.Warn("model emitted class_id outside the COCO-80 label map; detections with such ids are dropped and lower ids may be mislabeled",
+					"model", d.modelName, "layout", d.layout.String(), "class_id", r.classID, "label_count", len(yolo.Labels))
+			})
 			continue
 		}
-		conf := float64(r.score)
-		if conf > 1 {
-			conf = 1
-		}
-		x1 := clampF((float64(r.x1)-padX)/scale, 0, wf)
-		y1 := clampF((float64(r.y1)-padY)/scale, 0, hf)
-		x2 := clampF((float64(r.x2)-padX)/scale, 0, wf)
-		y2 := clampF((float64(r.y2)-padY)/scale, 0, hf)
+		conf := math.Min(float64(r.score), 1)
+		x1 := roundTo(clampF((float64(r.x1)-padX)/scale, 0, wf), 2)
+		y1 := roundTo(clampF((float64(r.y1)-padY)/scale, 0, hf), 2)
+		x2 := roundTo(clampF((float64(r.x2)-padX)/scale, 0, wf), 2)
+		y2 := roundTo(clampF((float64(r.y2)-padY)/scale, 0, hf), 2)
 		if x2 <= x1 || y2 <= y1 {
 			continue
 		}
 		dets = append(dets, Detection{
 			ClassID:    r.classID,
 			Label:      yolo.Labels[r.classID],
-			Confidence: conf,
+			Confidence: roundTo(conf, 4),
 			Box:        Box{x1, y1, x2, y2},
-			BoxNorm:    Box{x1 / wf, y1 / hf, x2 / wf, y2 / hf},
+			BoxNorm: Box{
+				roundTo(x1/wf, 6), roundTo(y1/hf, 6),
+				roundTo(x2/wf, 6), roundTo(y2/hf, 6),
+			},
 		})
-		if len(dets) >= maxDetections {
-			break
-		}
 	}
 	sort.Slice(dets, func(i, j int) bool { return dets[i].Confidence > dets[j].Confidence })
+	if len(dets) > maxDetections {
+		dets = dets[:maxDetections]
+	}
 	return dets, inferMs, nil
+}
+
+// roundTo rounds v to digits decimal places.
+func roundTo(v float64, digits int) float64 {
+	p := math.Pow10(digits)
+	return math.Round(v*p) / p
+}
+
+// Drain makes new Detect calls fail immediately with ErrDraining while
+// in-flight inference is left untouched. It is used on SIGTERM so queued
+// requests return 503 instead of waiting for a session.
+func (d *ORTDetector) Drain() {
+	d.drainOnce.Do(func() { close(d.drain) })
 }
 
 // Close releases all sessions, the env and the runtime. It is idempotent and
@@ -448,14 +592,21 @@ type rawDet struct {
 // and is an order of magnitude faster than draw.BiLinear, whose kernel weight
 // tables cost tens of MB and ~20-30 ms per frame — as much as the inference.
 func letterbox(img image.Image, size int) (data []float32, scale, padX, padY float64) {
+	canvas := image.NewRGBA(image.Rect(0, 0, size, size))
+	return letterboxInto(img, size, canvas, make([]float32, 3*size*size))
+}
+
+// letterboxInto is letterbox with caller-provided buffers, so ORTDetector can
+// reuse the RGBA canvas and tensor across requests (see inputPool).
+func letterboxInto(img image.Image, size int, canvas *image.RGBA, data []float32) ([]float32, float64, float64, float64) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	scale = min(float64(size)/float64(w), float64(size)/float64(h))
+	scale := min(float64(size)/float64(w), float64(size)/float64(h))
 	nw, nh := int(float64(w)*scale+0.5), int(float64(h)*scale+0.5)
 	nw = min(max(nw, 1), size)
 	nh = min(max(nh, 1), size)
 
-	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	dst := canvas.SubImage(image.Rect(0, 0, nw, nh)).(*image.RGBA)
 	if o, ok := img.(interface{ Opaque() bool }); ok && o.Opaque() {
 		// Opaque source (all JPEGs, most PNGs): plain copy, no compositing.
 		draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
@@ -471,10 +622,13 @@ func letterbox(img image.Image, size int) (data []float32, scale, padX, padY flo
 	// Integer grid: odd pads split floor/ceil (extra pixel goes right/bottom).
 	// padX/padY match the integer offsets below so un-letterbox inverts exactly.
 	offX, offY := padW/2, padH/2
-	padX, padY = float64(offX), float64(offY)
+	padX, padY := float64(offX), float64(offY)
 
 	plane := size * size
-	data = make([]float32, 3*plane)
+	if len(data) < 3*plane {
+		data = make([]float32, 3*plane)
+	}
+	data = data[:3*plane]
 	const inv = 1.0 / 255.0
 	const padV = float32(letterboxPad * inv)
 	for i := range data {

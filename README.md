@@ -46,11 +46,15 @@ override via shell env, e.g. `API_KEY=secret docker compose up --build`).
 - Binding is `shota3506/onnxruntime-purego` behind `internal/detector`
   (the primary raven engine requires e2e output).
   Swap it without touching `internal/httpapi`.
-- Alpine-edge runtime with musl-native ORT `.so` from apk
-  (`apk add onnxruntime`, no glibc shim); the server smoke-tests `dlopen`
-  at startup (`/ready` stays 503 on failure).
-- Tests: `go test ./...`; integration on `tests/testdata/bus.jpg` needs
-  `ORT_LIB_PATH` + `MODEL_PATH` set.
+- Alpine-edge runtime pinned by digest, with musl-native ORT `.so` from apk
+  (`apk add onnxruntime`, no glibc shim). The image is published for
+  `linux/amd64` and `linux/arm64`; the server smoke-tests `dlopen` at startup
+  and retries transient failures, while `/ready` stays 503 on failure.
+- Model downloads can be verified with `MODEL_SHA256`; a missing or corrupt
+  model is downloaded from `MODEL_URL` with short dial/TLS timeouts.
+- Tests: `go test ./...`; the real-model integration test can be run with
+  `scripts/test-integration.sh` (downloads ORT like CI unless `ORT_LIB_PATH`
+  is set).
 - Tuning: `POOL_SIZE × INTRA_THREADS ≈ NumCPU` (e.g. `POOL_SIZE=2`,
   `INTRA_THREADS=4` on 8 cores). Measured on this box (loaded):
   `n` ~23 ms, `s` ~60 ms per snapshot.
