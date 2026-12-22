@@ -453,7 +453,7 @@ defer resp.Body.Close()
 
 ## 11. Limites & notes d'exploitation
 
-- **CPU `amd64` et `arm64`** (manifest multi-arch publié en CI), Docker Alpine-edge épinglé (ORT musl depuis apk, pas de shim glibc). `CGO_ENABLED=0`.
+- **CPU `amd64` et `arm64`** (manifest multi-arch publié en CI), Docker Alpine 3.25 (ORT musl depuis apk, pas de shim glibc). `CGO_ENABLED=0`.
 - **Modèles** : `yolo26n` baked dans l'image (`/models/`), `yolo26s` via mount `./models_custom:/models_custom:ro` + `MODEL_PATH=/models_custom/yolo26s.onnx`. Ne jamais monter par-dessus `/models` (masquerait le modèle baked). Les fichiers `models_custom/*.onnx` ne sont pas versionnés.
 - **Concurrence** : pool de sessions ORT (`POOL_SIZE`) ; une requête = une session exclusive. Requête annulée → `499`. Au-delà de `4 × POOL_SIZE` requêtes en cours → `503` immédiat + `Retry-After`.
 - **Mémoire** : si `GOMEMLIMIT` n'est pas défini, une limite douce à 90 % de la limite cgroup est appliquée au GC (`debug.SetMemoryLimit`).

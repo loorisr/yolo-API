@@ -46,7 +46,7 @@ override via shell env, e.g. `API_KEY=secret docker compose up --build`).
 - Binding is `shota3506/onnxruntime-purego` behind `internal/detector`
   (the primary raven engine requires e2e output).
   Swap it without touching `internal/httpapi`.
-- Alpine-edge runtime pinned by digest, with musl-native ORT `.so` from apk
+- Alpine 3.25 runtime with musl-native ORT `.so` from apk
   (`apk add onnxruntime`, no glibc shim). The image is published for
   `linux/amd64` and `linux/arm64`; the server smoke-tests `dlopen` at startup
   and retries transient failures, while `/ready` stays 503 on failure.

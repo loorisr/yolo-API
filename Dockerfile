@@ -2,9 +2,8 @@
 # NVR Vision API — multi-stage build (SPEC §7).
 # Bakes ONLY yolo26n; mount yolo26s via ./models_custom + MODEL_PATH.
 # ORT comes from Alpine (musl-native .so, no glibc shim needed).
-# Stable (3.24) only carries ORT 1.24.x, so the runtime rides edge to track
-# latest. The edge digest and the ORT package version are pinned so a moving
-# edge cannot silently break ortAPIVersion = 23 or libonnxruntime.so.1.
+# The ORT minor version is constrained so a base image bump cannot silently
+# break ortAPIVersion = 23 or libonnxruntime.so.1.
 
 FROM golang:1.27-alpine AS builder
 RUN apk add --no-cache ca-certificates
@@ -14,9 +13,9 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -o /out/server ./cmd/server
 
-FROM alpine:edge@sha256:2dea97a48e36f00d50cb2bb9dda99384da355affd1e2041e85dcf20321d9cc83 AS runtime
+FROM alpine:3.25 AS runtime
 RUN apk add --no-cache \
-      onnxruntime=1.30.0-r0 \
+      onnxruntime~1.30 \
       ca-certificates libstdc++ libgomp \
  && adduser -D -u 10001 app \
  && mkdir -p /models /app && chown app:app /models /app
